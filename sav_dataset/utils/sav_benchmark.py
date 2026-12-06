@@ -8,7 +8,6 @@
 # and  https://github.com/davisvideochallenge/davis2017-evaluation
 # with their licenses found in the LICENSE_VOS_BENCHMARK and LICENSE_DAVIS files
 # in the sav_dataset directory.
-import math
 import os
 import time
 from collections import defaultdict
@@ -52,6 +51,8 @@ class VideoEvaluator:
                 all_frames = all_frames[1:-1]
 
             evaluator = Evaluator(name=vid_name, obj_id=obj_id)
+            if is_sav_format and all_frames:
+                evaluator.objects_in_gt.add(1)
             for frame in all_frames:
                 gt_array, pred_array = self.get_gt_and_pred(
                     gt_path, pred_path, frame, is_sav_format
@@ -86,9 +87,11 @@ class VideoEvaluator:
 
         gt_array = np.array(Image.open(gt_mask_path))
         pred_array = np.array(Image.open(pred_mask_path))
-        assert (
-            gt_array.shape[-2:] == pred_array.shape[-2:]
-        ), f"shape mismatch: {gt_mask_path}, {pred_mask_path}"
+        if gt_array.ndim != 2 or pred_array.ndim != 2 or gt_array.shape != pred_array.shape:
+            raise ValueError(
+                f"Expected matching 2D label masks: {gt_mask_path} {gt_array.shape}, "
+                f"{pred_mask_path} {pred_array.shape}"
+            )
 
         if is_sav_format:
             assert len(np.unique(gt_array)) <= 2, (
@@ -111,21 +114,29 @@ class VideoEvaluator:
 
         vid_gt_path = path.join(self.gt_root, vid_name)
         vid_pred_path = path.join(self.pred_root, vid_name)
-        all_files_and_dirs = sorted(os.listdir(vid_gt_path))
+        def png_frames(directory):
+            return sorted(
+                entry.name for entry in os.scandir(directory)
+                if entry.is_file() and entry.name.lower().endswith(".png")
+            )
+
+        frames = png_frames(vid_gt_path)
+        objects = sorted(entry.name for entry in os.scandir(vid_gt_path) if entry.is_dir())
+        if frames and objects:
+            raise ValueError(f"Mixed frame and object layouts in {vid_gt_path}")
         to_evaluate = []
-        if all(name.endswith(".png") for name in all_files_and_dirs):
+        if not objects:
             # All files are png files, dataset structure similar to DAVIS
             is_sav_format = False
-            frames = all_files_and_dirs
             obj_dir = None
             to_evaluate.append((frames, obj_dir, vid_gt_path, vid_pred_path))
         else:
             # SA-V dataset structure, going one layer down into each subdirectory
             is_sav_format = True
-            for obj_dir in all_files_and_dirs:
+            for obj_dir in objects:
                 obj_gt_path = path.join(vid_gt_path, obj_dir)
                 obj_pred_path = path.join(vid_pred_path, obj_dir)
-                frames = sorted(os.listdir(obj_gt_path))
+                frames = png_frames(obj_gt_path)
                 to_evaluate.append((frames, obj_dir, obj_gt_path, obj_pred_path))
         return to_evaluate, is_sav_format
 
@@ -178,12 +189,14 @@ def _seg2bmap(seg, width=None, height=None):
 
     h, w = seg.shape[:2]
 
+    if not (0 < width <= w and 0 < height <= h):
+        raise ValueError("Boundary dimensions must be positive and fit the input mask")
+
     ar1 = float(width) / float(height)
     ar2 = float(w) / float(h)
 
-    assert not (
-        width > w | height > h | abs(ar1 - ar2) > 0.01
-    ), "Cannot convert %dx%d seg to %dx%d bmap." % (w, h, width, height)
+    if abs(ar1 - ar2) > 0.01:
+        raise ValueError("Boundary dimensions must preserve the input aspect ratio")
 
     e = np.zeros_like(seg)
     s = np.zeros_like(seg)
@@ -201,13 +214,9 @@ def _seg2bmap(seg, width=None, height=None):
     if w == width and h == height:
         bmap = b
     else:
-        bmap = np.zeros((height, width))
-        for x in range(w):
-            for y in range(h):
-                if b[y, x]:
-                    j = 1 + math.floor((y - 1) + height / h)
-                    i = 1 + math.floor((x - 1) + width / h)
-                    bmap[j, i] = 1
+        bmap = np.zeros((height, width), dtype=bool)
+        y, x = np.nonzero(b)
+        bmap[y * height // h, x * width // w] = True
 
     return bmap
 
@@ -360,11 +369,16 @@ def benchmark(
         mask_videos = os.listdir(mask_root)
 
         # if the user passed the root directory instead of Annotations
-        if len(gt_videos) != len(mask_videos):
-            if "Annotations" in gt_videos:
-                if ".png" not in os.listdir(path.join(gt_root, "Annotations"))[0]:
-                    gt_root = path.join(gt_root, "Annotations")
-                    gt_videos = os.listdir(gt_root)
+        annotations = path.join(gt_root, "Annotations")
+        if (
+            "Annotations" not in mask_videos
+            and path.isdir(annotations)
+            and not set(gt_videos).intersection(
+                name for name in mask_videos if path.isdir(path.join(mask_root, name))
+            )
+        ):
+            gt_root = annotations
+            gt_videos = os.listdir(gt_root)
 
         # remove non-folder items
         gt_videos = list(filter(lambda x: path.isdir(path.join(gt_root, x)), gt_videos))
@@ -393,6 +407,11 @@ def benchmark(
                 exit(1)
 
             videos = sorted(gt_videos)
+
+        if not videos:
+            pool.close()
+            pool.join()
+            raise ValueError(f"No matching videos between {gt_root} and {mask_root}")
 
         if verbose:
             print(
@@ -476,7 +495,8 @@ def benchmark(
 
         # print to file
         result_path = path.join(mask_root, "results.csv")
-        print(f"Saving the results to {result_path}")
+        if verbose:
+            print(f"Saving the results to {result_path}")
         with open(result_path, "w") as f:
             f.write(out_string)
 
